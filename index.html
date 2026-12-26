@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Röntgen Aynası</title>
+<style>
+  body{margin:0;background:#02060c;color:#cfefff;font-family:system-ui,sans-serif;text-align:center;padding:12px}
+  canvas{max-width:100%;max-height:80vh;transform:scaleX(-1);border:1px solid #1d4a66;border-radius:8px}
+  button{font-size:18px;padding:10px 24px;border:0;border-radius:8px;background:#8fdcff;cursor:pointer}
+  p{margin:8px}
+  #panel{max-width:640px;margin:8px auto;padding:10px;border:1px solid #1d4a66;border-radius:8px;font-size:17px}
+  #panel button{margin:4px;font-size:16px;padding:8px 14px}
+  select{font-size:17px;padding:6px}
+  button:disabled{opacity:.5}
+</style>
+</head>
+<body>
+<p><button id="go">Kamerayı başlat</button> <button id="flip" disabled>Kamerayı çevir</button></p>
+<p><select id="mode"><option value="both">Kas + iskelet</option><option value="muscle">Yalnız kas</option><option value="bone">Yalnız iskelet</option></select>
+<label><input type="checkbox" id="names"> Adları göster</label>
+<button id="quiz">Yarışmayı başlat</button></p>
+<div id="panel">Öğrenmek için görüntüdeki sarı noktalara dokunun.</div>
+<p id="msg">Eğlence amaçlı simülasyondur. Vücudunuzun içini göstermez, tıbbi bilgi vermez.</p>
+<canvas id="c" width="1280" height="720"></canvas>
+<video id="v" playsinline muted hidden></video>
+
+<script type="module">
+const msg = document.getElementById('msg');
+const btn = document.getElementById('go');
+const v = document.getElementById('v');
+const c = document.getElementById('c');
+const g = c.getContext('2d');
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODELS = 'https://storage.googleapis.com/mediapipe-models/';
+let pose, hands, last = -1, facing = 'user', labels = [];
+const mode = document.getElementById('mode');
+const names = document.getElementById('names');
+const flip = document.getElementById('flip');
+
+async function camera() {
+  v.srcObject?.getTracks().forEach(t => t.stop());
+  v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  await v.play();
+  c.style.transform = facing === 'user' ? 'scaleX(-1)' : 'none';
+}
+
+flip.onclick = async () => {
+  flip.disabled = true;
+  facing = facing === 'user' ? 'environment' : 'user';
+  try { await camera(); }
+  catch (e) { msg.textContent = 'Kamera değiştirilemedi: ' + e.message; }
+  flip.disabled = false;
+};
+
+btn.onclick = async () => {
+  btn.disabled = true;
+  try {
+    msg.textContent = 'Modeller yükleniyor...';
+    const mp = await import(CDN + '/vision_bundle.mjs');
+    const files = await mp.FilesetResolver.forVisionTasks(CDN + '/wasm');
+    pose = await mp.PoseLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODELS + 'pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task' },
+      runningMode: 'VIDEO', numPoses: 1 });
+    hands = await mp.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODELS + 'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+      runningMode: 'VIDEO', numHands: 2 });
+    await camera();
+    flip.disabled = false;
+    msg.textContent = 'Simülasyon: görünen kemikler çizimdir. Biraz geri çekilin veya elinizi kameraya gösterin.';
+    requestAnimationFrame(loop);
+  } catch (e) {
+    msg.textContent = 'Başlatılamadı: ' + e.message;
+    btn.disabled = false;
+  }
+};
+
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function line(a, b, w) {
+  g.lineWidth = w;
+  g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+}
+function dot(p, r) { g.beginPath(); g.arc(p.x, p.y, r, 0, 7); g.fill(); }
+// Kemik: ince gövde ve iki yuvarlak uç
+function bone(a, b, w) {
+  line(a, b, w);
+  dot(a, w * 0.8); dot(b, w * 0.8);
+}
+
+// Kas: iki nokta arasında, ortası şişkin, lifli şekil
+function muscle(a, b, w, name) {
+  const len = dist(a, b);
+  g.save();
+  g.translate(a.x, a.y);
+  g.rotate(Math.atan2(b.y - a.y, b.x - a.x));
+  g.fillStyle = 'rgba(190,45,50,0.72)';
+  g.strokeStyle = 'rgba(255,165,150,0.8)';
+  g.lineWidth = Math.max(1, w * 0.04);
+  g.beginPath();
+  g.moveTo(0, 0);
+  g.quadraticCurveTo(len / 2, -w, len, 0);
+  g.quadraticCurveTo(len / 2, w, 0, 0);
+  g.fill(); g.stroke();
+  for (const k of [-0.55, 0, 0.55]) {
+    g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(len / 2, w * k, len, 0); g.stroke();
+  }
+  g.restore();
+  if (name) labels.push({ ...lerp(a, b, 0.5), name });
+}
+
+// Uzuv boyunca yana kaydırılmış kas
+function side(a, b, t0, t1, off, w, name) {
+  const d = dist(a, b) || 1;
+  const o = { x: -(b.y - a.y) / d * off, y: (b.x - a.x) / d * off };
+  const q = t => { const m = lerp(a, b, t); return { x: m.x + o.x, y: m.y + o.y }; };
+  muscle(q(t0), q(t1), w, name);
+}
+
+function muscles(p) {
+  const seen = (...ids) => ids.every(i => (p[i].visibility ?? 1) > 0.5);
+
+  if (seen(11, 12)) {
+    const width = dist(p[11], p[12]);
+    const neck = mid(p[11], p[12]);
+    const down = { x: -(p[11].y - p[12].y), y: p[11].x - p[12].x };
+    const hip = seen(23, 24) ? mid(p[23], p[24])
+      : { x: neck.x + down.x * 1.4, y: neck.y + down.y * 1.4 };
+    const chest = lerp(neck, hip, 0.2);
+
+    for (const i of [11, 12]) {
+      const first = i === 11;
+      if (seen(7, 8)) muscle(p[i === 11 ? 7 : 8], lerp(neck, hip, 0.06), width * 0.07, first ? 'Boyun' : '');
+      muscle(lerp(neck, p[i], 0.85), lerp(neck, chest, 0.1), width * 0.14, first ? 'Trapez' : '');
+      muscle(p[i], chest, width * 0.3, first ? 'Göğüs' : '');
+      // Yan karın
+      muscle(lerp(chest, p[i], 0.65), lerp(hip, p[i === 11 ? 23 : 24], seen(23, 24) ? 0.7 : 0), width * 0.14, first ? 'Yan karın' : '');
+    }
+    // Karın kasları: 4 sıra, 2 sütun
+    const u = { x: (p[11].x - p[12].x) / width, y: (p[11].y - p[12].y) / width };
+    for (let r = 0; r < 4; r++) for (const s of [-1, 1]) {
+      const shift = q => ({ x: q.x + u.x * width * 0.085 * s, y: q.y + u.y * width * 0.085 * s });
+      muscle(shift(lerp(neck, hip, 0.4 + r * 0.14)), shift(lerp(neck, hip, 0.53 + r * 0.14)),
+             width * 0.11, r === 1 && s === 1 ? 'Karın' : '');
+    }
+  }
+
+  // Kollar
+  for (const [s, e, wr] of [[11, 13, 15], [12, 14, 16]]) {
+    const first = s === 11;
+    if (seen(s, e)) {
+      const w = dist(p[s], p[e]) * 0.2;
+      side(p[s], p[e], 0.2, 0.95, w * 0.35, w, first ? 'Pazı (biseps)' : '');
+      side(p[s], p[e], 0.2, 0.95, -w * 0.35, w * 0.8, first ? 'Triseps' : '');
+      side(p[s], p[e], -0.1, 0.45, 0, w * 1.3, first ? 'Omuz (deltoid)' : '');
+    }
+    if (seen(e, wr)) {
+      const w = dist(p[e], p[wr]) * 0.15;
+      for (const k of [-1, 1]) side(p[e], p[wr], -0.05, 0.85, w * 0.3 * k, w, first && k === 1 ? 'Ön kol' : '');
+    }
+  }
+  // Bacaklar
+  for (const [h, k, a] of [[23, 25, 27], [24, 26, 28]]) {
+    const first = h === 23;
+    if (seen(h, k)) {
+      const w = dist(p[h], p[k]) * 0.16;
+      for (const n of [-1, 0, 1]) side(p[h], p[k], 0.02, 0.95, w * 0.55 * n, w, first && n === 0 ? 'Ön uyluk' : '');
+    }
+    if (seen(k, a)) {
+      const w = dist(p[k], p[a]) * 0.13;
+      for (const n of [-1, 1]) side(p[k], p[a], 0.05, 0.75, w * 0.35 * n, w, first && n === 1 ? 'Baldır' : '');
+    }
+  }
+}
+
+// Kamera aynalı gösterildiğinde yazılar ters çıkmasın
+function drawNames() {
+  const size = Math.max(14, c.width * 0.02);
+  g.font = size + 'px system-ui';
+  g.textAlign = 'center';
+  g.lineWidth = size / 4;
+  g.strokeStyle = '#000';
+  g.fillStyle = '#fff';
+  for (const l of labels) {
+    g.save();
+    g.translate(l.x, l.y);
+    if (facing === 'user') g.scale(-1, 1);
+    g.strokeText(l.name, 0, 0);
+    g.fillText(l.name, 0, 0);
+    g.restore();
+  }
+}
+
+const INFO = {
+  'Boyun': 'Sternokleidomastoid: başı yana çevirir ve öne eğer.',
+  'Trapez': 'Kürek kemiklerini hareket ettirir, omuz silkmeyi sağlar.',
+  'Göğüs': 'Büyük göğüs kası: kolu gövdeye yaklaştırır ve itme hareketinde çalışır.',
+  'Yan karın': 'Eğik karın kasları: gövdeyi döndürür ve yana eğer.',
+  'Karın': 'Düz karın kası: gövdeyi öne büker, duruşu destekler.',
+  'Pazı (biseps)': 'Dirseği büker ve avuç içini yukarı çevirir.',
+  'Triseps': 'Kolun arka kasıdır, dirseği düzleştirir.',
+  'Omuz (deltoid)': 'Kolu yana, öne ve arkaya kaldırır.',
+  'Ön kol': 'Bilek ve parmakları hareket ettiren birçok kastan oluşur.',
+  'Ön uyluk': 'Kuadriseps: dizi düzleştirir. Yürürken ve merdiven çıkarken çalışır.',
+  'Baldır': 'Parmak ucunda yükselmeyi ve adım atarken itmeyi sağlar.',
+  'Kafatası': 'Beyni korur. Yetişkinde 22 kemikten oluşur.',
+  'Köprücük kemiği': 'Göğüs kemiğini omuza bağlar.',
+  'Göğüs kemiği': 'Kaburgaların çoğu önde buraya bağlanır. Latince adı sternum.',
+  'Kaburgalar': '12 çifttir; kalp ve akciğerleri korur.',
+  'Omurga': 'Gövdeyi taşır ve omuriliği korur. Yaklaşık 33 omurdan oluşur.',
+  'Leğen kemiği': 'Gövdenin ağırlığını bacaklara aktarır.',
+  'Pazu kemiği (humerus)': 'Omuz ile dirsek arasındaki kemiktir.',
+  'Ön kol kemikleri': 'Radius ve ulna. Radius, ulna üzerinde dönerek avucu çevirir.',
+  'Uyluk kemiği (femur)': 'Vücudun en uzun ve en güçlü kemiğidir.',
+  'Diz kapağı': 'Patella: diz eklemini korur ve uyluk kasının gücünü artırır.',
+  'Kaval ve kamış kemiği': 'Tibia ağırlığı taşır; yanındaki ince fibula kaslara tutunma yeri sağlar.',
+  'El kemikleri': 'Her elde 27 kemik vardır.'
+};
+const panel = document.getElementById('panel');
+const quizBtn = document.getElementById('quiz');
+let quiz = false, target = null, score = 0, asked = 0, answered = false;
+
+function mark(q, name) { labels.push({ x: q.x, y: q.y, name }); }
+
+function boneLabels(p) {
+  const seen = (...ids) => ids.every(i => (p[i].visibility ?? 1) > 0.5);
+  if (seen(2, 5, 7, 8)) { const e = mid(p[2], p[5]); mark({ x: e.x, y: e.y - dist(p[7], p[8]) * 0.4 }, 'Kafatası'); }
+  if (seen(11, 12)) {
+    const neck = mid(p[11], p[12]), width = dist(p[11], p[12]);
+    const down = { x: -(p[11].y - p[12].y), y: p[11].x - p[12].x };
+    const hip = seen(23, 24) ? mid(p[23], p[24]) : { x: neck.x + down.x * 1.4, y: neck.y + down.y * 1.4 };
+    mark(lerp(neck, p[12], 0.5), 'Köprücük kemiği');
+    mark(lerp(neck, hip, 0.25), 'Göğüs kemiği');
+    const r = lerp(neck, hip, 0.45);
+    mark({ x: r.x - width * 0.28, y: r.y }, 'Kaburgalar');
+    mark(lerp(neck, hip, 0.75), 'Omurga');
+  }
+  if (seen(23, 24)) mark(mid(p[23], p[24]), 'Leğen kemiği');
+  if (seen(12, 14)) mark(lerp(p[12], p[14], 0.6), 'Pazu kemiği (humerus)');
+  if (seen(14, 16)) mark(lerp(p[14], p[16], 0.5), 'Ön kol kemikleri');
+  if (seen(24, 26)) mark(lerp(p[24], p[26], 0.5), 'Uyluk kemiği (femur)');
+  if (seen(26)) mark(p[26], 'Diz kapağı');
+  if (seen(26, 28)) mark(lerp(p[26], p[28], 0.5), 'Kaval ve kamış kemiği');
+}
+
+function button(text, fn) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.onclick = fn;
+  panel.append(b);
+}
+
+function ask() {
+  const list = [...new Set(labels.map(l => l.name))];
+  answered = false;
+  if (!list.length) {
+    target = null;
+    panel.textContent = 'Kameraya görünün, sonra devam edin. ';
+    button('Devam', ask);
+    return;
+  }
+  const others = list.filter(n => n !== target);
+  const pick = others.length ? others : list;
+  target = pick[Math.floor(Math.random() * pick.length)];
+  const options = [target, ...Object.keys(INFO).filter(n => n !== target).sort(() => Math.random() - 0.5).slice(0, 2)]
+    .sort(() => Math.random() - 0.5);
+  panel.textContent = 'Kırmızı halkayla gösterilen yer hangisi? ';
+  for (const name of options) button(name, () => {
+    if (answered) return;
+    answered = true; asked++;
+    const right = name === target;
+    if (right) score++;
+    panel.textContent = (right ? 'Doğru! ' : 'Yanlış. Cevap: ' + target + '. ') + INFO[target] + ' Puan: ' + score + '/' + asked + ' ';
+    button('Sonraki', ask);
+  });
+}
+
+quizBtn.onclick = () => {
+  quiz = !quiz;
+  quizBtn.textContent = quiz ? 'Yarışmayı bitir' : 'Yarışmayı başlat';
+  if (quiz) { score = asked = 0; target = null; ask(); }
+  else { target = null; panel.textContent = 'Puanınız: ' + score + '/' + asked; }
+};
+
+c.addEventListener('click', e => {
+  if (quiz) return;
+  const x = e.offsetX * c.width / c.clientWidth, y = e.offsetY * c.height / c.clientHeight;
+  const near = labels.map(l => ({ ...l, d: Math.hypot(l.x - x, l.y - y) })).sort((a, b) => a.d - b.d)[0];
+  if (near && near.d < c.width * 0.06) panel.textContent = near.name + ': ' + INFO[near.name];
+});
+
+function drawDots() {
+  g.fillStyle = '#ffd84d';
+  if (!quiz) for (const l of labels) dot(l, Math.max(5, c.width * 0.006));
+  const t = quiz && labels.find(l => l.name === target);
+  if (t) {
+    g.strokeStyle = '#ff3030';
+    g.lineWidth = Math.max(4, c.width * 0.006);
+    g.beginPath(); g.arc(t.x, t.y, c.width * 0.035, 0, 7); g.stroke();
+  }
+}
+
+function skull(p) {
+  const ear = dist(p[7], p[8]);
+  const r = Math.max(ear * 0.6, dist(p[2], p[5]) * 1.1);
+  const eyes = mid(p[2], p[5]);
+  const mouth = mid(p[9], p[10]);
+  const angle = Math.atan2(p[2].y - p[5].y, p[2].x - p[5].x);
+  const h = Math.max(dist(eyes, mouth), r * 0.5);
+  g.save();
+  g.translate(eyes.x, eyes.y);
+  g.rotate(angle);
+  g.lineWidth = r * 0.09;
+  g.beginPath(); g.ellipse(0, -r * 0.15, r, r * 1.1, 0, 0, 7); g.stroke();
+  g.fillStyle = '#021019';
+  for (const s of [-1, 1]) { g.beginPath(); g.ellipse(s * r * 0.4, 0, r * 0.27, r * 0.22, 0, 0, 7); g.fill(); }
+  g.beginPath(); g.moveTo(0, h * 0.25); g.lineTo(-r * 0.13, h * 0.6); g.lineTo(r * 0.13, h * 0.6); g.fill();
+  g.beginPath(); g.moveTo(-r * 0.7, h * 0.7); g.quadraticCurveTo(0, h * 2.3, r * 0.7, h * 0.7); g.stroke();
+  for (let i = -3; i <= 3; i++) line({ x: i * r * 0.11, y: h * 0.85 }, { x: i * r * 0.11, y: h * 1.15 }, r * 0.05);
+  g.restore();
+}
+
+function body(p) {
+  const seen = (...ids) => ids.every(i => (p[i].visibility ?? 1) > 0.5);
+  const width = seen(11, 12) ? dist(p[11], p[12]) : c.width * 0.2;
+  const w = width * 0.05;
+
+  if (seen(2, 5, 7, 8)) skull(p);
+
+  if (seen(11, 12)) {
+    const neck = mid(p[11], p[12]);
+    // Kalçalar görünmüyorsa gövdeyi omuzlardan aşağıya tahmin et
+    const down = { x: -(p[11].y - p[12].y), y: p[11].x - p[12].x };
+    const hip = seen(23, 24) ? mid(p[23], p[24])
+      : { x: neck.x + down.x * 1.4, y: neck.y + down.y * 1.4 };
+    const ux = (p[11].x - p[12].x) / width, uy = (p[11].y - p[12].y) / width;
+
+    // Omurga
+    for (let i = 0; i <= 14; i++) dot(lerp(neck, hip, i / 14), w * 0.75);
+    // Kaburgalar
+    for (let i = 0; i < 8; i++) {
+      const s = lerp(neck, hip, 0.1 + i * 0.07);
+      const e = lerp(neck, hip, 0.2 + i * 0.075);
+      const half = width * (0.3 + 0.12 * Math.sin((i + 1) / 9 * Math.PI));
+      for (const side of [-1, 1]) {
+        g.lineWidth = w * 0.45;
+        g.beginPath();
+        g.moveTo(s.x, s.y);
+        g.quadraticCurveTo(s.x + ux * half * 1.25 * side, s.y + uy * half * 1.25 * side,
+                           e.x + ux * half * 0.45 * side, e.y + uy * half * 0.45 * side);
+        g.stroke();
+      }
+    }
+    // Göğüs kemiği ve köprücük kemikleri
+    line(lerp(neck, hip, 0.12), lerp(neck, hip, 0.48), w);
+    bone(lerp(neck, hip, 0.08), p[11], w * 0.7);
+    bone(lerp(neck, hip, 0.08), p[12], w * 0.7);
+    if (seen(2, 5)) line(neck, mid(p[9], p[10]), w);
+  }
+
+  if (seen(23, 24)) {
+    const center = mid(p[23], p[24]);
+    const hw = dist(p[23], p[24]);
+    g.lineWidth = w;
+    for (const i of [23, 24]) {
+      g.beginPath();
+      g.moveTo(center.x, center.y - hw * 0.1);
+      g.quadraticCurveTo(p[i].x + (p[i].x - center.x), p[i].y - hw, p[i].x, p[i].y);
+      g.quadraticCurveTo(p[i].x, p[i].y + hw * 0.4, center.x, center.y + hw * 0.25);
+      g.stroke();
+    }
+  }
+
+  // Kollar: üst kol tek, ön kol çift kemik
+  for (const [s, e, wr] of [[11, 13, 15], [12, 14, 16]]) {
+    if (seen(s, e)) bone(p[s], p[e], w);
+    if (seen(e, wr)) double(p[e], p[wr], w * 0.6);
+  }
+  // Bacaklar
+  for (const [h, k, a, f] of [[23, 25, 27, 31], [24, 26, 28, 32]]) {
+    if (seen(h, k)) bone(p[h], p[k], w * 1.25);
+    if (seen(k, a)) { double(p[k], p[a], w * 0.75); dot(p[k], w * 1.2); }
+    if (seen(a, f)) bone(p[a], p[f], w * 0.6);
+  }
+}
+
+function double(a, b, w) {
+  const d = dist(a, b) || 1;
+  const ox = -(b.y - a.y) / d * w * 0.8, oy = (b.x - a.x) / d * w * 0.8;
+  for (const s of [-1, 1])
+    bone({ x: a.x + ox * s, y: a.y + oy * s }, { x: b.x + ox * s, y: b.y + oy * s }, w * 0.75);
+}
+
+function hand(p) {
+  const w = dist(p[0], p[9]) * 0.085;
+  for (const chain of [[0,1,2,3,4], [0,5,6,7,8], [0,9,10,11,12], [0,13,14,15,16], [0,17,18,19,20]])
+    for (let i = 0; i < chain.length - 1; i++)
+      bone(lerp(p[chain[i]], p[chain[i+1]], 0.12), lerp(p[chain[i]], p[chain[i+1]], 0.88), w);
+}
+
+function loop() {
+  if (v.videoWidth && v.currentTime !== last) {
+    if (c.width !== v.videoWidth || c.height !== v.videoHeight) { c.width = v.videoWidth; c.height = v.videoHeight; }
+    labels = [];
+    last = v.currentTime;
+    const t = performance.now();
+    const P = pose.detectForVideo(v, t);
+    const H = hands.detectForVideo(v, t);
+    const px = list => list.map(q => ({ x: q.x * c.width, y: q.y * c.height, visibility: q.visibility || undefined }));
+
+    g.filter = 'grayscale(1) invert(1) brightness(0.45) contrast(1.3)';
+    g.drawImage(v, 0, 0, c.width, c.height);
+    g.filter = 'none';
+    g.fillStyle = 'rgba(0,40,70,0.35)';
+    g.fillRect(0, 0, c.width, c.height);
+
+    g.strokeStyle = g.fillStyle = 'rgba(220,245,255,0.88)';
+    g.lineCap = 'round';
+    g.shadowColor = '#5cc8ff';
+    g.shadowBlur = 14;
+    const q = P.landmarks[0] && px(P.landmarks[0]);
+    if (q && mode.value !== 'muscle') body(q);
+    if (mode.value !== 'muscle') for (const h of H.landmarks) { g.fillStyle = g.strokeStyle = 'rgba(220,245,255,0.88)'; hand(px(h)); }
+    g.shadowBlur = 0;
+    if (q && mode.value !== 'bone') muscles(q);
+    if (q && mode.value !== 'muscle') boneLabels(q);
+    if (mode.value !== 'muscle' && H.landmarks[0]) mark(px(H.landmarks[0])[9], 'El kemikleri');
+    drawDots();
+    if (names.checked && !quiz) drawNames();
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
